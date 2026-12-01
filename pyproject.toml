@@ -82,6 +82,9 @@ dev = [
 where = ["src"]
 include = ["server*", "training*", "accel_timeslicer*"]
 
+[tool.setuptools.package-data]
+"server.observability" = ["static/*"]
+
 [tool.uv]
 conflicts = [
     [
