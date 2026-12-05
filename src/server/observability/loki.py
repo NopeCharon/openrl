@@ -15,8 +15,9 @@ from server.observability.log_selector import ClientLines, InvalidCursor, Select
 EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 # The scheduler names a worker pod orw-<Workload>, and a Workload's name ends with its role and replica index.
 ROLE = re.compile(r"-(trainer|sampler)(-\d+)?$")
-# The timestamp of the page's oldest line, then the lines already returned at that timestamp.
-CURSOR = re.compile(r"(\d+):([0-9a-f]{16}(?:,[0-9a-f]{16})*)", re.ASCII)
+# The timestamp of the page's oldest line, then the lines already returned at that timestamp. Nanoseconds since the epoch
+# fit in 19 digits until 2286.
+CURSOR = re.compile(r"(\d{1,19}):([0-9a-f]{16}(?:,[0-9a-f]{16})*)", re.ASCII)
 client: httpx.AsyncClient | None = None
 
 

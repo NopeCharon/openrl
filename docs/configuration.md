@@ -222,3 +222,6 @@ takes the level it prints, or `ERROR`. Lines without `stream` have severity
 A client pod's `openrl_client` label reaches Loki only if the shipper copies it,
 for example with a relabel rule from `__meta_kubernetes_pod_label_openrl_client`
 to `openrl_client`. A search (`q`) matches anywhere in a line, in any case.
+
+The logs endpoint returns `OPEN_RL_LOG_STORE` in its responses, so keep
+credentials out of the URL.

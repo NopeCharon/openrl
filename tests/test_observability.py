@@ -415,17 +415,19 @@ class LokiLogsTest(ApiTest):
     self.assertEqual((params["start"], params["end"], params["limit"], params["direction"]), (self.SINCE, self.UNTIL + 1, 1, "backward"))
 
   def test_client_lines_are_read_as_the_tenant_with_the_search_and_severity_pushed_to_loki(self):
-    self.lines.append((self.SINCE + 5, {"openrl_client": "c1", "stream": "stderr"}, "ERROR loss is nan"))
-    self.lines.append((self.SINCE + 4, {"openrl_client": "c1", "stream": "stderr"}, "INFO loss is 0.5"))
+    # The fake ignores the query, so the second line, which neither the search nor the severity matches, is left to the
+    # adapter's own severity filter.
+    self.lines.append((self.SINCE + 5, {"openrl_client": "c1", "stream": "stderr"}, "ERROR step 3. loss is nan"))
+    self.lines.append((self.SINCE + 4, {"openrl_client": "c1", "stream": "stderr"}, "INFO step 2. loss is 0.5"))
     self.enterContext(mock.patch.dict(os.environ, {"OPEN_RL_LOKI_TENANT": "team-a"}))
-    path = f"/api/v1/inspect/logs?run_id=r1&pod=client&q=loss%20is.&severity=ERROR&{self.WINDOW}"
+    path = f"/api/v1/inspect/logs?run_id=r1&pod=client&q=3.%20Loss&severity=ERROR&{self.WINDOW}"
     body = self.get(path, **{"model_meta:r1": meta(fine_tuning_type="full", client_log_id="c1")})
     self.get(f"/api/v1/inspect/logs?run_id=r1&pod=orw-fft-r1-trainer&{self.WINDOW}")
 
-    self.assertEqual([(r["message"], r["role"], r["severity"]) for r in body["records"]], [("ERROR loss is nan", "client", "ERROR")])
+    self.assertEqual([(r["message"], r["role"], r["severity"]) for r in body["records"]], [("ERROR step 3. loss is nan", "client", "ERROR")])
     self.assertIsNone(body["next_cursor"])
     _, _, params, headers = self.sent[0]
-    self.assertEqual(params["query"], r'{openrl_client="c1", stream="stderr"} |~ "(?i)loss\\ is\\."')
+    self.assertEqual(params["query"], r'{openrl_client="c1", stream="stderr"} |~ "(?i)3\\.\\ Loss"')
     self.assertEqual(headers, {"X-Scope-OrgID": "team-a"})
     self.assertEqual(self.sent[1][2]["query"], r'{namespace="ns", pod=~"orw\\-fft\\-r1\\-.*", pod="orw-fft-r1-trainer"}')
 
@@ -436,10 +438,12 @@ class LokiLogsTest(ApiTest):
     client = TestClient(api_server.app)
     malformed = client.get(f"/api/v1/inspect/logs?run_id=r1&{self.WINDOW}&cursor=t2")
     other_window = client.get(f"/api/v1/inspect/logs?run_id=r1&{self.WINDOW}&cursor={self.UNTIL + 1}:0123456789abcdef")
+    # More digits than Python converts to an int by default.
+    oversized = client.get(f"/api/v1/inspect/logs?run_id=r1&{self.WINDOW}&cursor={'9' * 5000}:0123456789abcdef")
 
     self.assertEqual(no_url["available"], False)
     self.assertIn("Set OPEN_RL_LOG_STORE=loki:<url>", no_url["error"])
-    for response in (malformed, other_window):
+    for response in (malformed, other_window, oversized):
       self.assertEqual((response.status_code, response.json()), (400, {"error": "Invalid or expired log cursor; repeat the query without it"}))
     self.assertEqual(self.sent, [])
 
