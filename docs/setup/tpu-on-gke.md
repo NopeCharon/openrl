@@ -131,9 +131,11 @@ parallelism on a second `ct6e-standard-4t` node, pass `trainer_backend=torchtita
 and the per-role device counts in `TINKER_TAGS` (or `user_metadata`):
 
 ```bash
-export TINKER_TAGS="openrl.exclusive=true,openrl.trainer_backend=torchtitan,openrl.trainer_device_count=4,openrl.sampler_device_count=4"
-uv run --extra cpu python scripts/run_training_e2e.py scenario=fft-gsm8k-rl \
-  base_model=Qwen/Qwen3-8B-Base base_url=http://127.0.0.1:23500 accelerator=tpu steps=10
+export TINKER_API_KEY=tml-dummy-key
+export TINKER_TAGS="openrl.fine_tuning_type=full,openrl.exclusive=true,openrl.trainer_accel_prefs=tpu,openrl.sampler_accel_prefs=tpu,openrl.trainer_backend=torchtitan,openrl.trainer_device_count=4,openrl.sampler_device_count=4"
+uv --project examples run python -m tinker_cookbook.recipes.rl_loop \
+  base_url=http://127.0.0.1:23500 model_name=Qwen/Qwen3-8B-Base \
+  loss_fn=importance_sampling batch_size=16 group_size=8 max_steps=10 save_every=0
 ```
 
 The first `create_model` creates a trainer Workload and Pod, and the first
