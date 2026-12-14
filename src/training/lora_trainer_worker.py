@@ -238,6 +238,7 @@ class LoraTrainingWorker(BaseTrainerWorker):
     self.load_base_model(base_model)
     assert self.base_model is not None
 
+    # Stage weights on CPU: safetensors rejects PrivateUse1 devices like "tpu"; PEFT copies them onto the model's device.
     if self.peft_model is None:
       self.peft_model = PeftModelForCausalLM.from_pretrained(
         self.base_model, adapter_dir, adapter_name=model_id, is_trainable=True, torch_device="cpu"
