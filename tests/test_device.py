@@ -174,5 +174,39 @@ class TestLoadFFTModel(unittest.TestCase):
     auto_model.from_pretrained.assert_called_once_with(state_path, dtype=torch.bfloat16, device_map=worker.device)
 
 
+class LoraLoadFromStateDeviceTests(unittest.TestCase):
+  def test_load_from_state_stages_adapter_and_optimizer_on_cpu(self) -> None:
+    from unittest.mock import MagicMock
+
+    from training.lora_trainer_worker import LoraTrainingWorker
+
+    with device_env("cpu"):
+      worker = LoraTrainingWorker()
+    worker.device = SimpleNamespace(type="tpu")
+    worker.base_model = MagicMock()
+    worker.base_model_name = "tiny/model"
+
+    with tempfile.TemporaryDirectory() as state_path:
+      Path(state_path, "metadata.json").write_text('{"base_model": "tiny/model", "has_optimizer": true}')
+      Path(state_path, "optimizer.pt").write_bytes(b"placeholder")
+      fake_peft = MagicMock()
+      fake_peft.peft_config = {}
+      fake_opt = MagicMock()
+      with (
+        patch("training.lora_trainer_worker.PeftModelForCausalLM.from_pretrained", return_value=fake_peft) as from_pretrained,
+        patch("training.lora_trainer_worker.active_adapter_parameters", return_value=[]),
+        patch("training.lora_trainer_worker.torch.optim.AdamW", return_value=fake_opt),
+        patch("training.lora_trainer_worker.torch.load", return_value={"state": {}, "param_groups": []}) as torch_load,
+      ):
+        # First adapter load uses PeftModelForCausalLM.from_pretrained
+        worker.load_from_state("model-1", state_path, restore_optimizer=True)
+        from_pretrained.assert_called_once_with(worker.base_model, state_path, adapter_name="model-1", is_trainable=True, torch_device="cpu")
+        torch_load.assert_called_once_with(f"{state_path}/optimizer.pt", map_location="cpu")
+
+        # Subsequent adapter load uses peft_model.load_adapter
+        worker.load_from_state("model-2", state_path, restore_optimizer=False)
+        fake_peft.load_adapter.assert_called_once_with(state_path, adapter_name="model-2", is_trainable=True, torch_device="cpu")
+
+
 if __name__ == "__main__":
   unittest.main()
