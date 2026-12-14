@@ -239,13 +239,15 @@ class LoraTrainingWorker(BaseTrainerWorker):
     assert self.base_model is not None
 
     if self.peft_model is None:
-      self.peft_model = PeftModelForCausalLM.from_pretrained(self.base_model, adapter_dir, adapter_name=model_id, is_trainable=True)
+      self.peft_model = PeftModelForCausalLM.from_pretrained(
+        self.base_model, adapter_dir, adapter_name=model_id, is_trainable=True, torch_device="cpu"
+      )
     else:
       if model_id in self.peft_model.peft_config:
         self.peft_model.delete_adapter(model_id)
         if model_id in self.adapter_states:
           del self.adapter_states[model_id]
-      self.peft_model.load_adapter(adapter_dir, adapter_name=model_id, is_trainable=True)
+      self.peft_model.load_adapter(adapter_dir, adapter_name=model_id, is_trainable=True, torch_device="cpu")
 
     self.peft_model.set_adapter(model_id)
     params = active_adapter_parameters(self.peft_model, model_id)
@@ -267,7 +269,7 @@ class LoraTrainingWorker(BaseTrainerWorker):
       if os.path.exists(optimizer_path):
         lr = 1e-4
         optimizer = torch.optim.AdamW(params, lr=lr)
-        optimizer.load_state_dict(torch.load(optimizer_path, map_location=self.device))
+        optimizer.load_state_dict(torch.load(optimizer_path, map_location="cpu"))
         adapter_state["optimizer"] = optimizer
         print(f"Restored optimizer state for '{model_id}' from {optimizer_path}")
 
