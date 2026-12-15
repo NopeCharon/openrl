@@ -135,6 +135,7 @@ and the per-role device counts in `TINKER_TAGS` (or `user_metadata`):
 export TINKER_API_KEY=tml-dummy-key
 export TINKER_TAGS="openrl.fine_tuning_type=full,openrl.exclusive=true,openrl.trainer_accel_prefs=tpu,openrl.sampler_accel_prefs=tpu,openrl.trainer_backend=torchtitan,openrl.trainer_device_count=4,openrl.sampler_device_count=4"
 uv --project examples run python -m tinker_cookbook.recipes.rl_loop \
+  log_path="$HOME/tinker-runs/rl-loop-$(date +%Y%m%d-%H%M%S)" \
   base_url=http://127.0.0.1:23500 model_name=Qwen/Qwen3-8B-Base \
   loss_fn=importance_sampling batch_size=16 group_size=8 max_steps=10 save_every=0
 ```
