@@ -35,16 +35,17 @@ a 4-chip `ct6e-standard-4t` node and will not claim an 8-chip node).
 
 ## 1. Create the TPU node pool
 
-Create the cluster as in the [GKE Setup Guide](gke-setup.md), then add the TPU
+Create the cluster as in the [GKE Setup Guide](gke-setup.md), then add a Spot TPU
 pool (see [Cloud TPU quotas and reservations](https://docs.cloud.google.com/tpu/docs/quota)
-for quota and reservation options):
+for quota and reservation options; replace `--spot` with
+`--reservation-affinity=specific --reservation=<reservation>` if using reserved
+capacity):
 
 ```bash
 gcloud container node-pools create tpu-v6e --project <project> --cluster <cluster> \
   --location <region> --node-locations <zone> \
   --machine-type ct6e-standard-1t --num-nodes 2 --disk-size 200 \
-  --node-labels=openrl.io/enabled=true \
-  --reservation-affinity=specific --reservation=<reservation>
+  --spot --node-labels=openrl.io/enabled=true
 ```
 
 `openrl.io/enabled=true` enrolls the node with the OpenRL scheduler. Put it in
