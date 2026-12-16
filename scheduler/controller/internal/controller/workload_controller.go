@@ -148,19 +148,86 @@ func validateExclusiveQueue(worker *openrlv1alpha1.Workload) error {
 	return nil
 }
 
+func (r *WorkloadReconciler) validateWorkerSpec(ctx context.Context, worker *openrlv1alpha1.Workload, request placement.Request) (placementPhaseResult, error) {
+	// The spec is immutable, so these failures are terminal, not retried.
+	if request.Memory <= 0 {
+		return placementPhaseResult{done: true}, r.fail(ctx, worker, "InvalidSpec", "spec.accelerator.memory must be a positive quantity")
+	}
+	if err := validateTemplate(worker); err != nil {
+		return placementPhaseResult{done: true}, r.fail(ctx, worker, "InvalidTemplate", err.Error())
+	}
+	if !worker.Spec.Exclusive && (worker.Spec.QueueName != "" || worker.Spec.PodGroup != "") {
+		return placementPhaseResult{done: true}, r.fail(ctx, worker, "InvalidSpec", "queueName and podGroup require exclusive: true")
+	}
+	if err := validateExclusiveQueue(worker); err != nil {
+		return placementPhaseResult{done: true}, r.fail(ctx, worker, "InvalidSpec", err.Error())
+	}
+	return placementPhaseResult{}, nil
+}
+
+// handleLostPod fails stateful trainers and non-retriable PodGroup members on
+// preemption or pod deletion instead of respawning them.
+func (r *WorkloadReconciler) handleLostPod(ctx context.Context, worker *openrlv1alpha1.Workload, pod *corev1.Pod, podName string) (bool, ctrl.Result, error) {
+	if worker.Spec.Role != openrlv1alpha1.RoleTrainer && worker.Spec.PodGroup == "" {
+		return false, ctrl.Result{}, nil
+	}
+	needsConfirm := pod == nil && ((worker.Status.Phase == openrlv1alpha1.PhaseFailed && (worker.Status.NodeName != "" || worker.Status.ClaimName != "")) ||
+		(worker.Status.Phase != openrlv1alpha1.PhaseFailed && lostPodReason(worker, nil) != ""))
+	if needsConfirm {
+		// findPod reads the cached informer; confirm NotFound against the API server before failing or clearing.
+		if live, err := r.readPod(ctx, r.fleetReader(), podName); err != nil {
+			return true, ctrl.Result{}, err
+		} else if live != nil {
+			return true, ctrl.Result{RequeueAfter: r.RetryInterval}, nil
+		}
+	}
+	if worker.Status.Phase == openrlv1alpha1.PhaseFailed {
+		if pod == nil && (worker.Status.NodeName != "" || worker.Status.ClaimName != "") {
+			return true, ctrl.Result{}, r.patchStatus(ctx, worker, func(s *openrlv1alpha1.WorkloadStatus) {
+				s.ClaimName, s.NodeName, s.GPUUUIDs = "", "", nil
+			})
+		}
+		return true, ctrl.Result{}, nil
+	}
+	if reason := lostPodReason(worker, pod); reason != "" {
+		if pod != nil {
+			return true, ctrl.Result{}, r.fail(ctx, worker, "Preempted", reason)
+		}
+		if r.Recorder != nil {
+			r.Recorder.Event(worker, corev1.EventTypeWarning, "Preempted", reason)
+		}
+		return true, ctrl.Result{}, r.patchStatus(ctx, worker, func(s *openrlv1alpha1.WorkloadStatus) {
+			s.Phase, s.Reason = openrlv1alpha1.PhaseFailed, reason
+			s.ClaimName, s.NodeName, s.GPUUUIDs = "", "", nil
+			setCondition(s, metav1.ConditionFalse, "Preempted", reason)
+		})
+	}
+	return false, ctrl.Result{}, nil
+}
+
+func (r *WorkloadReconciler) handleSchedulingGates(ctx context.Context, worker *openrlv1alpha1.Workload, pod *corev1.Pod, podName string) (bool, ctrl.Result, error) {
+	if pod == nil || len(pod.Spec.SchedulingGates) == 0 {
+		return false, ctrl.Result{}, nil
+	}
+	reason := "SchedulingGated"
+	if worker.Spec.QueueName != "" {
+		reason = "SchedulingGated: waiting for admission on " + worker.Spec.QueueName
+	}
+	return true, ctrl.Result{}, r.patchStatus(ctx, worker, func(status *openrlv1alpha1.WorkloadStatus) {
+		status.Phase = openrlv1alpha1.PhasePending
+		status.PodName = podName
+		status.Reason = reason
+		setCondition(status, metav1.ConditionFalse, "SchedulingGated", reason)
+	})
+}
+
 // placeExclusive places a non-shareable workload (exclusive or MultiDevice) via a
 // GA DRA ResourceClaimTemplate and a plain Pod (with optional queue / PodGroup
 // metadata). Core Kubernetes creates and garbage-collects the Pod-owned
 // ResourceClaim, and Kueue DRA accounts templates natively.
 func (r *WorkloadReconciler) placeExclusive(ctx context.Context, worker *openrlv1alpha1.Workload, request placement.Request, fleet *placement.Fleet) (ctrl.Result, error) {
-	if request.Memory <= 0 {
-		return ctrl.Result{}, r.fail(ctx, worker, "InvalidSpec", "spec.accelerator.memory must be a positive quantity")
-	}
-	if err := validateTemplate(worker); err != nil {
-		return ctrl.Result{}, r.fail(ctx, worker, "InvalidTemplate", err.Error())
-	}
-	if err := validateExclusiveQueue(worker); err != nil {
-		return ctrl.Result{}, r.fail(ctx, worker, "InvalidSpec", err.Error())
+	if outcome, err := r.validateWorkerSpec(ctx, worker, request); err != nil || outcome.done {
+		return outcome.result, err
 	}
 
 	podName := workerPodName(worker)
@@ -174,38 +241,8 @@ func (r *WorkloadReconciler) placeExclusive(ctx context.Context, worker *openrlv
 
 	// Stateful trainers cannot restart on blank weights, and PodGroup members
 	// (retriable-in-group=false) cannot rejoin once lost, even before binding.
-	if worker.Spec.Role == openrlv1alpha1.RoleTrainer || worker.Spec.PodGroup != "" {
-		needsConfirm := pod == nil && ((worker.Status.Phase == openrlv1alpha1.PhaseFailed && (worker.Status.NodeName != "" || worker.Status.ClaimName != "")) ||
-			(worker.Status.Phase != openrlv1alpha1.PhaseFailed && lostPodReason(worker, nil) != ""))
-		if needsConfirm {
-			// findPod reads the cached informer; confirm NotFound against the API server before failing or clearing.
-			if live, err := r.readPod(ctx, r.fleetReader(), podName); err != nil {
-				return ctrl.Result{}, err
-			} else if live != nil {
-				return ctrl.Result{RequeueAfter: r.RetryInterval}, nil
-			}
-		}
-		if worker.Status.Phase == openrlv1alpha1.PhaseFailed {
-			if pod == nil && (worker.Status.NodeName != "" || worker.Status.ClaimName != "") {
-				return ctrl.Result{}, r.patchStatus(ctx, worker, func(s *openrlv1alpha1.WorkloadStatus) {
-					s.ClaimName, s.NodeName, s.GPUUUIDs = "", "", nil
-				})
-			}
-			return ctrl.Result{}, nil
-		}
-		if reason := lostPodReason(worker, pod); reason != "" {
-			if pod != nil {
-				return ctrl.Result{}, r.fail(ctx, worker, "Preempted", reason)
-			}
-			if r.Recorder != nil {
-				r.Recorder.Event(worker, corev1.EventTypeWarning, "Preempted", reason)
-			}
-			return ctrl.Result{}, r.patchStatus(ctx, worker, func(s *openrlv1alpha1.WorkloadStatus) {
-				s.Phase, s.Reason = openrlv1alpha1.PhaseFailed, reason
-				s.ClaimName, s.NodeName, s.GPUUUIDs = "", "", nil
-				setCondition(s, metav1.ConditionFalse, "Preempted", reason)
-			})
-		}
+	if handled, res, err := r.handleLostPod(ctx, worker, pod, podName); handled {
+		return res, err
 	}
 
 	templateName := claimNameFor(worker)
@@ -253,17 +290,8 @@ func (r *WorkloadReconciler) placeExclusive(ctx context.Context, worker *openrlv
 		})
 	}
 
-	if len(pod.Spec.SchedulingGates) > 0 {
-		reason := "SchedulingGated"
-		if worker.Spec.QueueName != "" {
-			reason = "SchedulingGated: waiting for admission on " + worker.Spec.QueueName
-		}
-		return ctrl.Result{}, r.patchStatus(ctx, worker, func(status *openrlv1alpha1.WorkloadStatus) {
-			status.Phase = openrlv1alpha1.PhasePending
-			status.PodName = podName
-			status.Reason = reason
-			setCondition(status, metav1.ConditionFalse, "SchedulingGated", reason)
-		})
+	if handled, res, err := r.handleSchedulingGates(ctx, worker, pod, podName); handled {
+		return res, err
 	}
 
 	claimName := generatedClaimName(pod)
@@ -339,17 +367,7 @@ func (r *WorkloadReconciler) place(ctx context.Context, worker *openrlv1alpha1.W
 }
 
 func (r *WorkloadReconciler) validatePlacement(ctx context.Context, scope *placementScope) (placementPhaseResult, error) {
-	// The spec is immutable, so these failures are terminal, not retried.
-	if scope.request.Memory <= 0 {
-		return placementPhaseResult{done: true}, r.fail(ctx, scope.worker, "InvalidSpec", "spec.accelerator.memory must be a positive quantity")
-	}
-	if err := validateTemplate(scope.worker); err != nil {
-		return placementPhaseResult{done: true}, r.fail(ctx, scope.worker, "InvalidTemplate", err.Error())
-	}
-	if scope.worker.Spec.QueueName != "" || scope.worker.Spec.PodGroup != "" {
-		return placementPhaseResult{done: true}, r.fail(ctx, scope.worker, "InvalidSpec", "queueName and podGroup require exclusive: true")
-	}
-	return placementPhaseResult{}, nil
+	return r.validateWorkerSpec(ctx, scope.worker, scope.request)
 }
 
 func (r *WorkloadReconciler) resolvePlacementPod(ctx context.Context, scope *placementScope) (placementPhaseResult, error) {
@@ -523,7 +541,7 @@ func (r *WorkloadReconciler) reconcilePlacementPod(ctx context.Context, scope *p
 func (r *WorkloadReconciler) reportPlacement(ctx context.Context, scope *placementScope) (placementPhaseResult, error) {
 	if detail := unschedulableMessage(scope.pod); detail != "" {
 		reason := placement.Explain(scope.request, scope.fleet, detail)
-		if r.expired(scope.worker) {
+		if !isSchedulingGated(scope.worker) && r.expired(scope.worker) {
 			return placementPhaseResult{done: true}, r.fail(ctx, scope.worker, "Unschedulable", reason)
 		}
 		return placementPhaseResult{done: true, result: ctrl.Result{RequeueAfter: r.RetryInterval}}, r.patchStatus(ctx, scope.worker, func(status *openrlv1alpha1.WorkloadStatus) {

@@ -1684,6 +1684,35 @@ func TestExclusivePreemptionLifecycle(t *testing.T) {
 	if getPod(t, r, "orw-ev") == nil {
 		t.Fatal("standalone sampler did not respawn")
 	}
+
+	// Preempted TPU gang trainer fails without respawning into a dead PodGroup.
+	tpuNodeObj := tpuNode("tpu-kueue", "tpu-v6e-slice")[0].(*corev1.Node)
+	tpuNodeObj.Labels[NodeLabelKueue] = "true"
+	tpuTr := tpuWorker("tpu-tr", "m")
+	tpuTr.Spec.Exclusive, tpuTr.Spec.QueueName = true, "openrl-lq"
+	tpuTr.Spec.PodGroup, tpuTr.Spec.PodGroupSize = "gang-tpu", 2
+	r, rec = newReconciler(t, tpuNodeObj, tpuTr), record.NewFakeRecorder(10)
+	r.Recorder = rec
+	settle(t, r, "tpu-tr")
+	tpuPod := getPod(t, r, "orw-tpu-tr")
+	tpuPod.Spec.NodeName = "tpu-kueue"
+	_ = r.Update(ctx, tpuPod)
+	tpuPod = getPod(t, r, "orw-tpu-tr")
+	tpuPod.Status = corev1.PodStatus{
+		Phase:      corev1.PodRunning,
+		Conditions: []corev1.PodCondition{{Type: corev1.PodScheduled, Status: corev1.ConditionTrue}},
+	}
+	_ = r.Status().Update(ctx, tpuPod)
+	runReconcile(t, r, "tpu-tr")
+	tpuPod = getPod(t, r, "orw-tpu-tr")
+	tpuPod.Status.Conditions = append(tpuPod.Status.Conditions, corev1.PodCondition{Type: corev1.DisruptionTarget, Status: corev1.ConditionTrue, Reason: "PreemptedByKueue"})
+	_ = r.Status().Update(ctx, tpuPod)
+	runReconcile(t, r, "tpu-tr")
+	_ = r.Delete(ctx, tpuPod)
+	runReconcile(t, r, "tpu-tr")
+	if st := getWorker(t, r, "tpu-tr").Status; st.Phase != openrlv1alpha1.PhaseFailed || st.Reason != "PreemptedByKueue" || st.ReleasedAt == nil || len(rec.Events) != 1 || getPod(t, r, "orw-tpu-tr") != nil {
+		t.Fatalf("TPU trainer preemption mismatch: st=%+v events=%d pod=%v", st, len(rec.Events), getPod(t, r, "orw-tpu-tr"))
+	}
 }
 
 func TestExclusiveWorkloadWaitsForTerminatingClaimTemplate(t *testing.T) {

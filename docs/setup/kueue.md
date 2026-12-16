@@ -2,15 +2,13 @@
 
 Kueue is **optional**. If you do not install Kueue, leave `OPEN_RL_KUEUE_QUEUE` unset and leave `openrl.io/kueue=true` off your nodes; OpenRL works out of the box with `open-rl-scheduler` alone.
 
-> **GPU-only for now:** TPU clusters and mixed GPU/TPU clusters are not supported with Kueue yet. Setting `OPEN_RL_KUEUE_QUEUE` currently breaks TPU workloads until TPU support on the Kueue path is wired and validated.
-
-Enable Kueue when you want cluster-level queueing, priority ordering, or all-or-nothing gang admission for multi-pod GPU jobs (such as a dedicated RL trainer and its vLLM samplers). See [Design 019](../designs/019-kueue-gang-scheduling.md) for the full design.
+Enable Kueue when you want cluster-level queueing, priority ordering, or all-or-nothing gang admission for multi-pod GPU or TPU jobs (such as a dedicated RL trainer and its vLLM samplers). See [Design 019](../designs/019-kueue-gang-scheduling.md) for the full design.
 
 ## 1. Install Kueue
 
 Follow the [Kueue installation guide](https://kueue.sigs.k8s.io/docs/installation/) (tested with Kueue v0.21+ on Kubernetes 1.34+ with GA DRA).
 
-In Kueue's `kueue-manager-config` ConfigMap (`controller_manager_config.yaml`), enable the `pod` integration, make sure `managedJobsNamespaceSelector` includes `openrl-system`, and map NVIDIA's DRA `DeviceClass` (`gpu.nvidia.com`) to a logical resource name so Kueue can account `ResourceClaimTemplate` GPUs (with the `KueueDRAIntegration` feature gate enabled on Kueue v0.18+, previously `DynamicResourceAllocation`):
+In Kueue's `kueue-manager-config` ConfigMap (`controller_manager_config.yaml`), ensure the `pod` integration is enabled (enabled by default in Kueue v0.21+) and `managedJobsNamespaceSelector` includes `openrl-system`. For GPU DRA clusters, also map NVIDIA's DRA `DeviceClass` (`gpu.nvidia.com`) to a logical resource name so Kueue can account `ResourceClaimTemplate` GPUs (with the `KueueDRAIntegration` feature gate enabled on Kueue v0.18+, previously `DynamicResourceAllocation`; TPU-only clusters do not need `deviceClassMappings`):
 
 ```yaml
 integrations:
@@ -82,6 +80,76 @@ metadata:
   namespace: openrl-system
 spec:
   clusterQueue: openrl-cq
+```
+
+### TPU-Only Clusters
+
+For a TPU-only cluster, put `cpu`, `memory`, and `google.com/tpu` in one `resourceGroups` entry under your TPU `ResourceFlavor` (see [Kueue ResourceFlavor concepts](https://kueue.sigs.k8s.io/docs/concepts/resource_flavor/)). If your cluster has only one TPU shape, `nodeLabels: { openrl.io/kueue: "true" }` alone is enough; when multiple TPU shapes share a `ClusterQueue`, add each shape's `gke-tpu-accelerator` and `gke-tpu-topology` labels:
+
+```yaml
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: ResourceFlavor
+metadata:
+  name: kueue-tpu-v6e-1
+spec:
+  nodeLabels:
+    openrl.io/kueue: "true"
+    cloud.google.com/gke-tpu-accelerator: tpu-v6e-slice
+    cloud.google.com/gke-tpu-topology: 1x1
+---
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: ClusterQueue
+metadata:
+  name: openrl-cq
+spec:
+  namespaceSelector: {}
+  resourceGroups:
+    - coveredResources: ["cpu", "memory", "google.com/tpu"]
+      flavors:
+        - name: kueue-tpu-v6e-1
+          resources:
+            - name: "cpu"
+              nominalQuota: "64"
+            - name: "memory"
+              nominalQuota: "512Gi"
+            - name: "google.com/tpu"
+              nominalQuota: "4"
+```
+
+### Mixed GPU + TPU Clusters
+
+To share one `LocalQueue` (`gang-lq` → `openrl-cq`) across GPU and TPU workloads (required for gang-scheduling hybrid GPU+TPU RL jobs):
+
+1. Label both your Kueue GPU and TPU node pools with `openrl.io/enabled=true` and `openrl.io/kueue=true`.
+2. Add a `ResourceFlavor` per TPU `(accelerator, topology)` shape and put `google.com/tpu` in a **separate `resourceGroups` entry** on `openrl-cq` (replacing the GPU-only `openrl-cq` above).
+3. Size the first `resourceGroups` entry's `cpu` and `memory` quota to include **both** the GPU and TPU nodes, and keep `kueue-gpu-pool` free of GPU-only `nodeLabels` and `nodeTaints` (Kueue injects the assigned flavor's `nodeLabels` and `nodeTaints` onto TPU pods as well when they draw `cpu`/`memory` from it; if you add multiple GPU flavors later, move `["cpu", "memory"]` into its own neutral first `resourceGroups` entry so GPU flavor labels/taints cannot leak onto TPU pods).
+4. Use `queueingStrategy: BestEffortFIFO` (the default) so a queued GPU job does not block TPU jobs behind it when TPU `google.com/tpu` quota and shared `cpu`/`memory` quota are free. The snippet below reuses the `kueue-gpu-pool` and `kueue-tpu-v6e-1` `ResourceFlavor`s defined above:
+
+```yaml
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: ClusterQueue
+metadata:
+  name: openrl-cq
+spec:
+  queueingStrategy: BestEffortFIFO
+  namespaceSelector: {}
+  resourceGroups:
+    - coveredResources: ["cpu", "memory", "nvidia.com/gpu"]
+      flavors:
+        - name: kueue-gpu-pool
+          resources:
+            - name: "cpu"
+              nominalQuota: "128"
+            - name: "memory"
+              nominalQuota: "1024Gi"
+            - name: "nvidia.com/gpu"
+              nominalQuota: "8"
+    - coveredResources: ["google.com/tpu"]
+      flavors:
+        - name: kueue-tpu-v6e-1
+          resources:
+            - name: "google.com/tpu"
+              nominalQuota: "4"
 ```
 
 ## 4. Point the API Server at the LocalQueue

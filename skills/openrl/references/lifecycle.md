@@ -67,9 +67,10 @@ about 8B. H100s (80 GiB) take a 27B LoRA trainer and sampler on one device each,
 1. **Prefer a bigger device.** `openrl.exclusive=true` gives the job its own trainer and
    sampler. If the cluster has a larger pool, the scheduler places them where they fit;
    nothing else changes. Check `/dashboard` or ask the platform owner which pools exist.
-   On clusters with Kueue enabled (`OPEN_RL_KUEUE_QUEUE`), exclusive GPU workloads submit
-   to Kueue as a gang and wait in `Pending (SchedulingGated: ...)` until all devices in
-   the gang can be admitted together.
+   On clusters with Kueue enabled (`OPEN_RL_KUEUE_QUEUE`), exclusive GPU and single-host TPU
+   workloads (including mixed GPU+TPU RL gangs) submit to Kueue as a gang and wait in
+   `Pending (SchedulingGated: ...)` until all devices in the gang can be admitted
+   together (TPU nodes must carry `openrl.io/kueue=true`).
 2. **Spread the trainer over several devices on one host.**
    - **GPU LoRA:** set `openrl.trainer_backend=automodel` and `openrl.trainer_device_count=N`
      (2 to 8). The Automodel trainer shards the model with FSDP2 across `N` GPUs on one
