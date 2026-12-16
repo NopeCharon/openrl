@@ -23,7 +23,7 @@ What runs on TPU:
 | --- | --- | --- |
 | GKE version | `1.35` or newer | Matches [GKE Setup Guide](gke-setup.md) (`resource.k8s.io/v1` APIs used by the OpenRL scheduler). |
 | CPU node pool | `e2-standard-4` | API server, scheduler, Redis, sampling pool dispatchers, client jobs. |
-| TPU node pool | `ct6e-standard-1t` (single-chip) or `ct6e-standard-4t` / `ct6e-standard-8t` (multi-chip FFT), one node per worker | A LoRA job needs two single-chip nodes (trainer and sampler); a multi-chip FFT job needs one matching-size node for its trainer and one for its sampler. |
+| TPU node pool | `ct6e-standard-1t` (single-chip) or `ct6e-standard-4t` / `ct6e-standard-8t` (multi-chip FFT), one node per worker | Supported scheduler families: v5e (`ct5lp-hightpu-*`), v6e (`ct6e-standard-*`), v5p (`ct5p-hightpu-*`), and `tpu7x`. A LoRA job needs two single-chip nodes (trainer and sampler); a multi-chip FFT job needs one matching-size node for its trainer and one for its sampler. |
 | Shared storage | `1Ti standard-rwx` Filestore PVC | Adapter snapshots, FFT checkpoints, compile caches, and the Hugging Face cache. Same as the GPU setup. |
 
 Each TPU worker takes a whole node: GKE's TPU device plugin grants all chips on
@@ -47,6 +47,9 @@ gcloud container node-pools create tpu-v6e --project <project> --cluster <cluste
   --machine-type ct6e-standard-1t --num-nodes 2 --disk-size 200 \
   --spot --node-labels=openrl.io/enabled=true
 ```
+
+> [!TIP]
+> Spot TPU availability varies by zone. Pass `--async` so `gcloud` returns immediately rather than waiting on provisioning if capacity is unavailable, and try another zone if needed.
 
 `openrl.io/enabled=true` enrolls the node with the OpenRL scheduler. Put it in
 `--node-labels`, not on the nodes by hand: a node recreated after a scale to
@@ -117,8 +120,9 @@ A model chooses TPU with `openrl.trainer_accel_prefs` and
 export TINKER_TAGS="openrl.trainer_accel_prefs=tpu,openrl.sampler_accel_prefs=tpu"
 ```
 
-Full fine-tuning also requires `openrl.exclusive=true`. The E2E runner sets
-both accelerator tags automatically for TPU suites:
+Full fine-tuning requires `openrl.exclusive=true` and a cluster deployed with `openrl-fft.yaml`. To enable FP8 sampling on TPU, set `openrl.sampler_dtype=fp8`.
+
+The E2E runner sets the accelerator tags automatically for TPU suites (`--suite tpu` runs TPU LoRA GSM8K; `--suite tpu-full` runs both TPU LoRA and single-chip TPU FFT):
 
 ```bash
 ./tests/e2e/run.sh test --namespace openrl-system --suite tpu
@@ -126,7 +130,7 @@ both accelerator tags automatically for TPU suites:
 
 ### Multi-chip full fine-tuning (single host)
 
-To full fine-tune a larger dense Qwen3 model (such as `Qwen/Qwen3-8B-Base`)
+Make sure the cluster is deployed with `openrl-fft.yaml`. To full fine-tune a larger dense Qwen3 model (such as `Qwen/Qwen3-8B-Base`)
 across the 4 chips of a `ct6e-standard-4t` node and sample it with 4-way tensor
 parallelism on a second `ct6e-standard-4t` node, pass `trainer_backend=torchtitan`
 and the per-role device counts in `TINKER_TAGS` (or `user_metadata`):
@@ -169,6 +173,7 @@ pools with `openrl.io/enabled=true`, and deploy `openrl-lora.yaml` (or
 Workers default to GPU unless `tpu` is set, and GPU and TPU LoRA jobs on the
 same base model use separate shared runtimes (see
 [Choosing an accelerator](../configuration.md#choosing-an-accelerator)).
+If [Kueue gang scheduling](../designs/019-kueue-gang-scheduling.md) (`OPEN_RL_KUEUE_QUEUE`) is enabled for GPU workloads, TPU workloads automatically stay off the Kueue queue and land on TPU nodes without `openrl.io/kueue=true`; do not label TPU nodes with `openrl.io/kueue=true`.
 
 ## Cleanup
 

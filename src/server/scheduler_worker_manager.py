@@ -389,15 +389,16 @@ def pod_group_name(owner: str) -> str:
 
 
 def kueue_spec(worker: Worker) -> dict[str, Any]:
-  """Optional cluster-queue and PodGroup fields for exclusive Workloads.
+  """Optional cluster-queue and PodGroup fields for exclusive GPU Workloads.
 
-  Shared 1-GPU FFT workloads (exclusive=False) stay off the queue and land on
-  the separate non-Kueue node pool (the scheduler excludes openrl.io/kueue=true
-  nodes for non-queued workloads). Shared LoRA runtimes receive queueName for
-  quota accounting without a PodGroup so mixed SFT/RL adapters never deadlock.
+  Shared 1-GPU FFT workloads (exclusive=False) and TPU workloads stay off the
+  queue and land on non-Kueue node pools (the scheduler excludes
+  openrl.io/kueue=true nodes for non-queued workloads). Shared LoRA runtimes
+  receive queueName for quota accounting without a PodGroup so mixed SFT/RL
+  adapters never deadlock.
   """
   queue = os.getenv("OPEN_RL_KUEUE_QUEUE", "").strip()
-  if not worker.exclusive or not queue:
+  if not worker.exclusive or not queue or worker.pod_spec.workload_type == "TPU":
     return {}
   extra: dict[str, Any] = {"queueName": queue}
   if priority := os.getenv("OPEN_RL_PRIORITY_CLASS", "").strip():
@@ -405,10 +406,11 @@ def kueue_spec(worker: Worker) -> dict[str, Any]:
   # Dedicated active RL jobs launch trainer + vLLM sampler(s) together at
   # create_model time, so they form one gang. Completed models sampled later
   # (after delete_model released the trainer), shared LoRA runtimes, SFT jobs,
-  # and non-vLLM sampler backends stay single-pod so a pod never waits on a
-  # missing gang member.
+  # hybrid GPU+TPU jobs, and non-vLLM sampler backends stay single-pod so a pod
+  # never waits on a missing gang member.
   vllm_sampler = (os.getenv("SAMPLING_BACKEND") or "vllm").strip().lower() == "vllm"
-  if vllm_sampler and worker.meta.recipe == "rl" and worker.meta.status == "active" and not worker.meta.shares_runtime():
+  both_gpu = worker.meta.accelerator_for("trainer") != "tpu" and worker.meta.accelerator_for("sampler") != "tpu"
+  if vllm_sampler and both_gpu and worker.meta.recipe == "rl" and worker.meta.status == "active" and not worker.meta.shares_runtime():
     extra["podGroup"] = pod_group_name(worker.owner)
     extra["podGroupSize"] = 1 + worker.meta.sampler_replicas
   return extra
