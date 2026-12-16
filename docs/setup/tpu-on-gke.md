@@ -54,6 +54,11 @@ gcloud container node-pools create tpu-v6e --project <project> --cluster <cluste
 `openrl.io/enabled=true` enrolls the node with the OpenRL scheduler. Put it in
 `--node-labels`, not on the nodes by hand: a node recreated after a scale to
 zero comes back with the pool's labels only, and the scheduler stops seeing it.
+If you enable optional [Kueue gang scheduling](kueue.md), also include
+`openrl.io/kueue=true` in `--node-labels`. Note that `openrl.io/kueue=true` is
+all-or-nothing on TPU: every TPU Workload is `exclusive: true`, so with
+`OPEN_RL_KUEUE_QUEUE` set, unlabeled TPU nodes receive no work, and with the
+label set and no queue configured, no TPU Workload places.
 
 Verify that each TPU node reports allocatable `google.com/tpu` chips and GKE's
 TPU accelerator label:

@@ -637,3 +637,120 @@ func TestTPUWorkerMemoryLimitDerivedFromNodeShape(t *testing.T) {
 		t.Errorf("memory limit set on node without allocatable memory: %s", podNoMem.Spec.Containers[0].Resources.Limits.Memory().String())
 	}
 }
+
+func TestTPUWorkloadStampsKueueMetadataAndRespectsSchedulingGates(t *testing.T) {
+	kueueTPU := tpuNode("tpu-kueue", "tpu-v6e-slice")[0].(*corev1.Node)
+	kueueTPU.Labels[NodeLabelKueue] = "true"
+	plainTPU := tpuNode("tpu-plain", "tpu-v5-lite-podslice")[0].(*corev1.Node)
+
+	w := tpuWorker("t-kueue", "model-a")
+	w.Spec.Exclusive = true
+	w.Spec.Accelerator.Memory = resource.MustParse("12Gi")
+	w.Spec.QueueName = "gang-lq"
+	w.Spec.PodGroup = "gang-tpu"
+	w.Spec.PodGroupSize = 2
+	w.Spec.PriorityClassName = "high-priority"
+
+	r := newReconciler(t, kueueTPU, plainTPU, w)
+	r.PlacementTimeout = time.Minute
+	runReconcile(t, r, "t-kueue")
+
+	pod := getPod(t, r, "orw-t-kueue")
+	if pod == nil {
+		t.Fatal("queued TPU workload did not create pod")
+	}
+	if pod.Labels[kueueQueueLabel] != "gang-lq" || pod.Labels[kueuePodGroupLabel] != "gang-tpu" {
+		t.Errorf("kueue labels = %v, want queue=gang-lq podGroup=gang-tpu", pod.Labels)
+	}
+	if pod.Annotations[kueuePodGroupTotalCountAnno] != "2" || pod.Annotations[kueuePodGroupRetriableAnno] != "false" {
+		t.Errorf("kueue annotations = %v, want total-count=2 retriable=false", pod.Annotations)
+	}
+	if pod.Spec.PriorityClassName != "high-priority" {
+		t.Errorf("priorityClassName = %q, want high-priority", pod.Spec.PriorityClassName)
+	}
+	if got := pod.Spec.NodeSelector[NodeLabelTPUAccelerator]; got != "tpu-v6e-slice" {
+		t.Errorf("accelerator = %q, want tpu-v6e-slice (must ignore non-kueue v5e node)", got)
+	}
+
+	// Simulate Kueue holding the pod with a scheduling gate.
+	pod.Spec.SchedulingGates = []corev1.PodSchedulingGate{{Name: "kueue.x-k8s.io/admission"}}
+	if err := r.Update(context.Background(), pod); err != nil {
+		t.Fatal(err)
+	}
+	runReconcile(t, r, "t-kueue")
+	gated := getWorker(t, r, "t-kueue")
+	if gated.Status.Phase != openrlv1alpha1.PhasePending || !strings.Contains(gated.Status.Reason, "SchedulingGated") {
+		t.Fatalf("gated status = (%q, %q), want Pending / SchedulingGated", gated.Status.Phase, gated.Status.Reason)
+	}
+
+	// Backdate the SchedulingGated condition past PlacementTimeout; lifting the gate
+	// must reset the clock rather than failing immediately on Unschedulable.
+	for i := range gated.Status.Conditions {
+		if gated.Status.Conditions[i].Type == openrlv1alpha1.ConditionPlaced {
+			gated.Status.Conditions[i].LastTransitionTime = metav1.NewTime(time.Now().Add(-5 * time.Minute))
+		}
+	}
+	if err := r.Status().Update(context.Background(), gated); err != nil {
+		t.Fatal(err)
+	}
+	pod = getPod(t, r, "orw-t-kueue")
+	pod.Spec.SchedulingGates = nil
+	if err := r.Update(context.Background(), pod); err != nil {
+		t.Fatal(err)
+	}
+	markUnschedulable(t, r, "t-kueue", time.Now())
+	runReconcile(t, r, "t-kueue")
+	after := getWorker(t, r, "t-kueue")
+	if after.Status.Phase != openrlv1alpha1.PhasePending || !strings.Contains(after.Status.Reason, "Unschedulable") {
+		t.Fatalf("after unschedulable status = (%q, %q), want Pending / Unschedulable (not Failed)", after.Status.Phase, after.Status.Reason)
+	}
+}
+
+func TestTPUQueueRequiresExclusive(t *testing.T) {
+	w := tpuWorker("t-nonexcl", "model-a")
+	w.Spec.Exclusive = false
+	w.Spec.QueueName = "gang-lq"
+	r := newReconciler(t, append(tpuNode("tpu-a", "tpu-v6e-slice"), w)...)
+	runReconcile(t, r, "t-nonexcl")
+	after := getWorker(t, r, "t-nonexcl")
+	if after.Status.Phase != openrlv1alpha1.PhaseFailed || !strings.Contains(after.Status.Reason, "exclusive: true") {
+		t.Fatalf("status = (%q, %q), want Failed mentioning exclusive: true", after.Status.Phase, after.Status.Reason)
+	}
+}
+
+func TestTPUKueueSamplerLostPodLifecycle(t *testing.T) {
+	ctx := context.Background()
+	setup := func(name string, podGroup string, podGroupSize int32) (*WorkloadReconciler, *corev1.Pod) {
+		n := tpuNode("tpu-kueue", "tpu-v6e-slice")[0].(*corev1.Node)
+		n.Labels[NodeLabelKueue] = "true"
+		w := tpuWorker(name, "model-a")
+		w.Spec.Role = openrlv1alpha1.RoleSampler
+		w.Spec.Exclusive = true
+		w.Spec.QueueName = "gang-lq"
+		w.Spec.PodGroup = podGroup
+		w.Spec.PodGroupSize = podGroupSize
+		r := newReconciler(t, n, w)
+		settle(t, r, name)
+		return r, getPod(t, r, "orw-"+name)
+	}
+
+	// Pre-bind TPU PodGroup sampler lost before placement fails instead of respawning into a dead PodGroup.
+	r, pod := setup("tpu-gang-s", "gang-tpu", 2)
+	if err := r.Delete(ctx, pod); err != nil {
+		t.Fatal(err)
+	}
+	runReconcile(t, r, "tpu-gang-s")
+	if st := getWorker(t, r, "tpu-gang-s").Status; st.Phase != openrlv1alpha1.PhaseFailed || getPod(t, r, "orw-tpu-gang-s") != nil {
+		t.Fatalf("pre-bind TPU gang sampler respawned: st=%+v pod=%v", st, getPod(t, r, "orw-tpu-gang-s"))
+	}
+
+	// Standalone TPU sampler (PodGroup == "") still respawns when its pod is deleted.
+	r, pod = setup("tpu-solo-s", "", 0)
+	if err := r.Delete(ctx, pod); err != nil {
+		t.Fatal(err)
+	}
+	settle(t, r, "tpu-solo-s")
+	if getPod(t, r, "orw-tpu-solo-s") == nil {
+		t.Fatal("standalone TPU sampler did not respawn")
+	}
+}

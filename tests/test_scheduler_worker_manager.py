@@ -906,44 +906,33 @@ class SchedulerWorkerManagerTest(unittest.TestCase):
     self.assertNotIn("podGroup", sampler["spec"])
     self.assertNotIn("podGroupSize", sampler["spec"])
 
-  def test_tpu_workloads_stay_off_kueue_queue(self) -> None:
-    meta = {
-      "base_model": "Qwen/Qwen2.5-0.5B",
-      "fine_tuning_type": "full",
-      "exclusive": True,
-      "recipe": "rl",
-      "trainer_accel_prefs": "tpu",
-      "sampler_accel_prefs": "tpu",
-    }
-    s = self.store_with("job-tpu", meta)
-    with patch.dict(os.environ, {"OPEN_RL_KUEUE_QUEUE": "gang-lq"}), patch("server.worker_manager.get_state_store", return_value=s):
-      self.manager.ensure("job-tpu", "trainer")
-      self.manager.ensure("job-tpu", "sampler")
-    self.assertEqual(len(self.api.created), 2)
-    for w in self.api.created:
-      self.assertNotIn("queueName", w["spec"])
-      self.assertNotIn("podGroup", w["spec"])
-      self.assertNotIn("podGroupSize", w["spec"])
-
-  def test_hybrid_gpu_tpu_omits_pod_group_on_gpu_worker(self) -> None:
-    meta = {
-      "base_model": "Qwen/Qwen2.5-0.5B",
-      "fine_tuning_type": "lora",
-      "exclusive": True,
-      "recipe": "rl",
-      "trainer_accel_prefs": "gpu",
-      "sampler_accel_prefs": "tpu",
-    }
-    s = self.store_with("job-hybrid", meta)
-    with patch.dict(os.environ, {"OPEN_RL_KUEUE_QUEUE": "gang-lq"}), patch("server.worker_manager.get_state_store", return_value=s):
-      self.manager.ensure("job-hybrid", "trainer")
-      self.manager.ensure("job-hybrid", "sampler")
-    trainer, sampler = self.api.created
-    self.assertEqual(trainer["spec"]["queueName"], "gang-lq")
-    self.assertNotIn("podGroup", trainer["spec"])
-    self.assertNotIn("podGroupSize", trainer["spec"])
-    self.assertNotIn("queueName", sampler["spec"])
-    self.assertNotIn("podGroup", sampler["spec"])
+  def test_tpu_and_hybrid_rl_gang_under_shared_kueue_queue(self) -> None:
+    cases = (
+      ("job-tpu", "tpu", "tpu", ("TPU", "TPU")),
+      ("job-hybrid", "tpu", "gpu", ("TPU", "GPU")),
+    )
+    with patch.dict(os.environ, {"OPEN_RL_KUEUE_QUEUE": "gang-lq", "SAMPLING_BACKEND": ""}):
+      for model_id, trainer_accel, sampler_accel, want_types in cases:
+        with self.subTest(model_id=model_id):
+          api = FakeCustomObjectsApi()
+          manager = SchedulerWorkerManager(custom_api=api, apps_api=FakeApi(), networking_api=FakeApi())
+          meta = {
+            "base_model": "Qwen/Qwen2.5-0.5B",
+            "fine_tuning_type": "full",
+            "exclusive": True,
+            "recipe": "rl",
+            "trainer_accel_prefs": trainer_accel,
+            "sampler_accel_prefs": sampler_accel,
+          }
+          with patch("server.worker_manager.get_state_store", return_value=self.store_with(model_id, meta)):
+            manager.ensure(model_id, "trainer")
+            manager.ensure(model_id, "sampler")
+          self.assertEqual(len(api.created), 2)
+          for w, want_type in zip(api.created, want_types, strict=True):
+            self.assertEqual(w["spec"]["accelerator"].get("type", "GPU"), want_type)
+            self.assertEqual(w["spec"]["queueName"], "gang-lq")
+            self.assertEqual(w["spec"]["podGroup"], f"gang-{model_id}")
+            self.assertEqual(w["spec"]["podGroupSize"], 2)
 
 
 class MixedSamplingSessionTest(unittest.IsolatedAsyncioTestCase):

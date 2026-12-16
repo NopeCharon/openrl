@@ -10,6 +10,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 
 	openrlv1alpha1 "github.com/openrl-dev/openrl/scheduler/controller/api/v1alpha1"
@@ -111,6 +112,7 @@ func (r *WorkloadReconciler) placeTPU(ctx context.Context, worker *openrlv1alpha
 	for _, phase := range []placementPhase{
 		r.validatePlacement,
 		r.resolvePlacementPod,
+		r.checkTPULostPod,
 		r.ensureTPUPod,
 		r.reportPlacement,
 	} {
@@ -122,11 +124,21 @@ func (r *WorkloadReconciler) placeTPU(ctx context.Context, worker *openrlv1alpha
 	return ctrl.Result{}, nil
 }
 
+func (r *WorkloadReconciler) checkTPULostPod(ctx context.Context, scope *placementScope) (placementPhaseResult, error) {
+	if handled, res, err := r.handleLostPod(ctx, scope.worker, scope.pod, scope.podName); handled {
+		return placementPhaseResult{done: true, result: res}, err
+	}
+	return placementPhaseResult{}, nil
+}
+
 // ensureTPUPod creates the worker's pod on the smallest node shape that
 // holds it. kube-scheduler finds a free node of that shape or leaves the pod
 // pending.
 func (r *WorkloadReconciler) ensureTPUPod(ctx context.Context, scope *placementScope) (placementPhaseResult, error) {
 	if scope.pod != nil {
+		if handled, res, err := r.handleSchedulingGates(ctx, scope.worker, scope.pod, scope.podName); handled {
+			return placementPhaseResult{done: true, result: res}, err
+		}
 		return placementPhaseResult{}, nil
 	}
 	shape := tpuShape(scope.request, scope.fleet)
@@ -145,6 +157,7 @@ func (r *WorkloadReconciler) ensureTPUPod(ctx context.Context, scope *placementS
 	pod, err := r.basePod(scope.worker, scope.podName, nil)
 	if err == nil {
 		attachTPUChips(pod, scope.worker, shape)
+		attachKueueMetadata(pod, scope.worker)
 	}
 	if err := r.submitPod(ctx, scope.worker, scope.podName, pod, err); err != nil {
 		return placementPhaseResult{}, err
@@ -153,6 +166,9 @@ func (r *WorkloadReconciler) ensureTPUPod(ctx context.Context, scope *placementS
 		status.Phase = openrlv1alpha1.PhasePlacing
 		status.PodName = scope.podName
 		status.Reason = "PodCreated"
+		if scope.worker.Spec.QueueName != "" {
+			setCondition(status, metav1.ConditionFalse, "SchedulingGated", "SchedulingGated: waiting for admission on "+scope.worker.Spec.QueueName)
+		}
 	})
 }
 
