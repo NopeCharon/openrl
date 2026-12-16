@@ -4,6 +4,7 @@ Results land in the `open_rl:future:<id>` list that `retrieve_future` already re
 import base64
 import json
 import math
+import struct
 import sys
 import time
 from array import array
@@ -12,6 +13,7 @@ from typing import Any
 
 import redis.asyncio as redis
 
+from server.stability_store import STABILITY_REDIS_URL_ENV, StabilityStore, get_stability_store, validate_sequence_id
 from server.telemetry import sample_answered
 
 RESULT_TTL_SECONDS = 300
@@ -23,6 +25,72 @@ SWEEP_PAGE = 100
 TOPK_MASK_LOGPROB = -99999.0
 _LITTLE_ENDIAN = sys.byteorder == "little"
 _INF = math.inf
+_TOPK_BLOB_HEADER = struct.Struct("<II")
+
+
+def pack_topk_blob(ids_bytes: bytes, lps_bytes: bytes, k: int, length: int) -> bytes:
+  """Pack little-endian int32 token IDs and float32 logprobs into a single binary cache blob.
+
+  Layout: `<II` header (`length`, `k`) followed by `length * k * 4` int32 bytes and
+  `length * k * 4` float32 bytes.
+  """
+  k = int(k)
+  length = int(length)
+  if k < 0 or length < 0:
+    raise ValueError(f"Invalid top-K blob dimensions: length={length}, k={k}")
+  expected = length * k * 4
+  if len(ids_bytes) != expected or len(lps_bytes) != expected:
+    raise ValueError(f"Expected {expected} bytes each for length={length}, k={k}; got {len(ids_bytes)} and {len(lps_bytes)}")
+  return _TOPK_BLOB_HEADER.pack(length, k) + ids_bytes + lps_bytes
+
+
+def unpack_topk_blob(raw: bytes) -> tuple[bytes, bytes, int, int]:
+  """Unpack a binary top-K blob into `(ids_bytes, lps_bytes, k, length)`."""
+  if len(raw) < _TOPK_BLOB_HEADER.size:
+    raise ValueError(f"Truncated top-K blob ({len(raw)} bytes)")
+  length, k = _TOPK_BLOB_HEADER.unpack_from(raw, 0)
+  expected = length * k * 4
+  if len(raw) != _TOPK_BLOB_HEADER.size + 2 * expected:
+    raise ValueError(f"Corrupted top-K blob: expected {_TOPK_BLOB_HEADER.size + 2 * expected} bytes for ({length}, {k}), got {len(raw)}")
+  ids_start = _TOPK_BLOB_HEADER.size
+  lps_start = ids_start + expected
+  return raw[ids_start:lps_start], raw[lps_start:], k, length
+
+
+def extract_topk_blobs_for_redis(request_id: str, result: dict[str, Any]) -> tuple[dict[str, Any], list[tuple[str, bytes]]]:
+  """Strip per-sequence top-K arrays from `result` and return `(stripped_result, [(sequence_id, blob), ...])`.
+
+  Sequence IDs match `api_server.sample_sequence_ids(request_id, num_samples)` (`f"{request_id}:{index}"`).
+  Empty sequences (`length <= 0` or `k <= 0`) do NOT get `topk_sequence_id` stamped and emit no blob.
+  """
+  compacted = compact_sample_result(result)
+  sequences = compacted.get("sequences")
+  if not isinstance(sequences, list):
+    return compacted, []
+  blobs: list[tuple[str, bytes]] = []
+  new_seqs: list[Any] = []
+  stripped_any = False
+  for index, seq in enumerate(sequences):
+    if isinstance(seq, dict):
+      unpacked = unpack_topk_b64(seq)
+      if unpacked is not None:
+        ids_bytes, lps_bytes, k, length = unpacked
+        entry = {key: val for key, val in seq.items() if key not in ("topk_token_ids_b64", "topk_logprobs_b64", "topk_logprobs")}
+        if length > 0 and k > 0:
+          seq_id = validate_sequence_id(f"{request_id}:{index}")
+          blobs.append((seq_id, pack_topk_blob(ids_bytes, lps_bytes, k, length)))
+          entry["topk_sequence_id"] = seq_id
+          entry["topk_k"] = k
+          entry["topk_length"] = length
+        new_seqs.append(entry)
+        stripped_any = True
+        continue
+    new_seqs.append(seq)
+  if not stripped_any:
+    return compacted, []
+  out = dict(compacted)
+  out["sequences"] = new_seqs
+  return out, blobs
 
 
 def _array_to_le_bytes(code: str, values: Sequence[Any]) -> bytes:
@@ -199,8 +267,14 @@ def entry_record(entry_id: str, fields: dict[str, str]) -> dict[str, Any]:
 
 
 class SamplingStore:
-  def __init__(self, client: redis.Redis):
+  def __init__(self, client: redis.Redis, stability_store: StabilityStore | None = None):
     self.redis = client
+    self._stability_store = stability_store
+
+  def _get_stability_store(self) -> StabilityStore | None:
+    if self._stability_store is None:
+      self._stability_store = get_stability_store(require_remote=True)
+    return self._stability_store
 
   async def accept(self, record: dict[str, Any]) -> str:
     """The new request's id, or the id already stored under its idempotency key."""
@@ -234,7 +308,20 @@ class SamplingStore:
     """Save the first final result and drop the pending entry. False if it already has one. A saved result is recorded
     as a sample its client got, started at started_at, or when the request was accepted."""
     stream, future, entry_id = stream_key(record["pool"]), future_key(record["request_id"]), record["entry_id"]
-    payload = json.dumps(compact_sample_result(result))
+    topk_blobs: list[tuple[str, bytes]] = []
+    if record.get("record_stability_info"):
+      stripped, topk_blobs = extract_topk_blobs_for_redis(record["request_id"], result)
+      payload = json.dumps(stripped)
+    else:
+      payload = json.dumps(compact_sample_result(result))
+
+    if topk_blobs:
+      stability = self._get_stability_store()
+      if stability is None:
+        raise RuntimeError(
+          f"record_stability_info requires {STABILITY_REDIS_URL_ENV} to be configured (refusing to write top-K blobs to control-plane Redis)"
+        )
+      await stability.put(topk_blobs)
 
     async def save(pipe) -> bool:
       if not await pipe.xrange(stream, entry_id, entry_id):

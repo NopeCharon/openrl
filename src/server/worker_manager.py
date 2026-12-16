@@ -17,6 +17,7 @@ from accel_timeslicer.workload import TRAINER_TIME_SLICE_GROUP, workload_job_id
 from server.estimator import footprint
 from server.model_metadata import TrainingModelMetadata, decode_model_metadata, runtime_name
 from server.sampling_dispatcher import tmp_root
+from server.stability_store import STABILITY_REDIS_URL_ENV
 from server.store import get_state_store
 
 PROJECT_DIR = Path(__file__).resolve().parents[2]
@@ -103,6 +104,8 @@ def worker_env(meta: TrainingModelMetadata, base_model: str, runtime: str, is_lo
     ),
   }
   env["OPEN_RL_WEIGHT_SYNC_STRATEGY"] = meta.weight_sync_config.strategy
+  if value := os.getenv(STABILITY_REDIS_URL_ENV):
+    env[STABILITY_REDIS_URL_ENV] = value
   if role == "trainer":
     env["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
     if meta.master_dtype is not None:
